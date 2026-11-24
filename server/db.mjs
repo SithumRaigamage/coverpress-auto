@@ -136,6 +136,8 @@ const MIGRATIONS = [
   ["covers", "source", "TEXT NOT NULL DEFAULT ''"],
   ["covers", "approved_render_id", "TEXT NOT NULL DEFAULT ''"],
   ["renders", "meta", "TEXT NOT NULL DEFAULT ''"],
+  // 1–2 sentences shown on the shelf card; drafted by llama3.2 or typed.
+  ["projects", "description", "TEXT NOT NULL DEFAULT ''"],
   ["jobs", "progress", "TEXT NOT NULL DEFAULT ''"],
   ["jobs", "log", "TEXT NOT NULL DEFAULT ''"],
   ["jobs", "started_at", "TEXT NOT NULL DEFAULT ''"],

@@ -22,7 +22,8 @@ import { loadImage } from "@napi-rs/canvas";
 import { composeCover } from "../lib/cover.mjs";
 import { artFit, mergeVision } from "../lib/qc.mjs";
 import { sampleAccent } from "../lib/color.mjs";
-import { rawgLookup, llmCopy, llmReview, fetchBuffer } from "../lib/sources.mjs";
+import { rawgLookup, llmReview, fetchBuffer } from "../lib/sources.mjs";
+import { backCopy, explainQc, moodColour } from "../lib/assist.mjs";
 import * as repo from "./repo.mjs";
 import { providerKey } from "./auth.mjs";
 import { llmConfig, llmOpts } from "./llm.mjs";
@@ -100,6 +101,7 @@ export async function buildCover({
   kind = "build",
   catalog = null,
   aiArt = null,
+  assist = null,
   onRawgCall,
 }) {
   const cover = repo.getCover(db, accountId, coverId);
@@ -108,7 +110,7 @@ export async function buildCover({
   repo.setCoverStatus(db, coverId, "processing");
   reporter.begin(attempt);
   try {
-    return await buildOnce({ db, dataDir, secret, accountId, coverId, cover, logger, bleed, reporter, kind, catalog, aiArt, onRawgCall });
+    return await buildOnce({ db, dataDir, secret, accountId, coverId, cover, logger, bleed, reporter, kind, catalog, aiArt, assist, onRawgCall });
   } catch (error) {
     // Whatever went wrong, the cover must not stay stuck on "Building".
     // A retryable failure is moved back to queued by the worker.
@@ -118,7 +120,11 @@ export async function buildCover({
   }
 }
 
-async function buildOnce({ db, dataDir, secret, accountId, coverId, cover, logger, bleed, reporter, kind, catalog, aiArt, onRawgCall }) {
+async function buildOnce({ db, dataDir, secret, accountId, coverId, cover, logger, bleed, reporter, kind, catalog, aiArt, assist, onRawgCall }) {
+  // Each Ollama feature: its llama3.2/llava call, or null when switched off
+  // (or no assist wired in) — the lib/assist.mjs fallbacks then run instead.
+  const ask = (feature) => (assist ? assist.askFor(feature) : null);
+  const featureOn = (feature) => (assist ? assist.enabled(feature) : true);
   let meta = repo.coverMeta(cover);
   let copy = repo.coverCopy(cover);
   let source = repo.coverSource(cover);
@@ -284,46 +290,63 @@ async function buildOnce({ db, dataDir, secret, accountId, coverId, cover, logge
   }
   if (front) versionMeta.front = { url: front.url, source: front.source, kind: front.kind, width: front.width, height: front.height };
 
-  /* 5 — back-cover copy */
+  /* 5 — back-cover copy (one llama3.2 call: tagline, 60–90 word blurb, 3–4 bullets) */
   reporter.step("copy");
   if (variant && meta) {
-    const fresh = await llmCopy(meta, llmOpts(llm, "text", { seed })).catch(() => null);
-    if (fresh?.blurb) {
-      copy = fresh;
+    const fresh = await backCopy(meta, ask("backCopy"), { seed });
+    if (fresh.source === "ollama") {
+      copy = { tagline: fresh.tagline, blurb: fresh.blurb, features: fresh.features };
       repo.setCoverMeta(db, coverId, { copy });
       versionMeta.copy = "ollama";
-      reporter.done("copy", `Ollama · seed ${seed} · ${wordCount(copy.blurb)} words`);
+      reporter.done("copy", `llama3.2 · seed ${seed} · ${wordCount(copy.blurb)} words`);
     } else {
       versionMeta.copy = copy ? "kept" : "rawg";
-      reporter.done("copy", `Ollama unavailable — ${copy ? "previous copy kept" : "RAWG description used"}.`);
+      reporter.done("copy", `Ollama unavailable or off — ${copy ? "previous copy kept" : "RAWG description used"}.`);
     }
   } else if (copy) {
     versionMeta.copy = "stored";
     reporter.done("copy", `Saved copy · ${wordCount(copy.blurb)} words`);
   } else if (auto && meta) {
     // A dead local Ollama is not fatal: deterministic RAWG fallbacks fill the slots.
-    copy = await llmCopy(meta, llmOpts(llm, "text")).catch(() => null);
-    if (copy) repo.setCoverMeta(db, coverId, { copy });
-    versionMeta.copy = copy ? "ollama" : "rawg";
-    reporter.done("copy", copy ? `Ollama · ${wordCount(copy.blurb)} words` : "Ollama unavailable — RAWG description used.");
+    const drafted = await backCopy(meta, ask("backCopy"));
+    if (drafted.source === "ollama") {
+      copy = { tagline: drafted.tagline, blurb: drafted.blurb, features: drafted.features };
+      repo.setCoverMeta(db, coverId, { copy });
+    }
+    versionMeta.copy = drafted.source === "ollama" ? "ollama" : "rawg";
+    reporter.done("copy", drafted.source === "ollama" ? `llama3.2 · ${wordCount(copy.blurb)} words` : "Ollama unavailable or off — RAWG description used.");
   } else {
     reporter.skip("copy", "No metadata — the back panel uses defaults.");
   }
 
-  /* Layout seed: a variant moves the title and takes its band colour from the art.
-     Nudges tuned for the previous art (zoom, offsets) do not carry over. */
-  if (variant) {
-    const overrides = repo.coverOverrides(cover);
-    const accent = front?.file ? await sampleAccent(front.file, cover.accent || undefined) : overrides.accent;
-    const layout = {
-      titleAnchor: seed % 2 === 0 ? "top" : "bottom",
-      titleAlign: seed % 4 < 2 ? "left" : "center",
-      ...(accent ? { accent } : {}),
-    };
+  /* Layout and mood. A new cover or a variant gets a band/spine colour from its
+     mood (llama3.2, or a genre table), checked against the art's own colour and
+     darkened until white text reaches 4.5:1. A colour the user chose in the live
+     preview is locked and kept. A variant also moves the title; nudges tuned for
+     the previous art (zoom, offsets) do not carry over. */
+  if (auto && meta && !keepStored) {
+    const overrides = repo.coverOverrides(repo.getCover(db, accountId, coverId));
+    const layout = {};
+    if (!source.colourLocked) {
+      const artColour = front?.file ? await sampleAccent(front.file, null) : null;
+      const mood = await moodColour(meta, ask("moodColour"), { artColour });
+      layout.accent = mood.colour;
+      layout.spineColor = mood.colour;
+      versionMeta.mood = { mood: mood.mood, colour: mood.colour, contrast: mood.contrast, source: mood.source };
+      repo.setCoverSource(db, coverId, { ...repo.coverSource(repo.getCover(db, accountId, coverId)), mood: mood.mood });
+      reporter.log(
+        `Mood ${mood.mood} (${mood.source === "ollama" ? "llama3.2" : "genre fallback"}) · band ${mood.colour}` +
+          `${artColour ? `, checked against art ${artColour}` : ""} · white text ${mood.contrast}:1.`
+      );
+    }
+    if (variant) {
+      layout.titleAnchor = seed % 2 === 0 ? "top" : "bottom";
+      layout.titleAlign = seed % 4 < 2 ? "left" : "center";
+    }
     const { zoom, offX, offY, ...rest } = overrides;
-    repo.setCoverOverrides(db, coverId, { ...rest, ...layout });
-    versionMeta.layout = layout;
-    reporter.log(`Layout seed ${seed}: title ${layout.titleAnchor}/${layout.titleAlign}${accent ? `, band ${accent} sampled from the art` : ""}.`);
+    repo.setCoverOverrides(db, coverId, variant ? { ...rest, ...layout } : { ...overrides, ...layout });
+    if (Object.keys(layout).length) versionMeta.layout = layout;
+    if (variant) reporter.log(`Layout seed ${seed}: title ${layout.titleAnchor}/${layout.titleAlign}.`);
   }
 
   /* 6 — render */
@@ -372,16 +395,24 @@ async function buildOnce({ db, dataDir, secret, accountId, coverId, cover, logge
   reporter.done("render", `v${version} · ${out.width} × ${out.height} px`);
 
   /* 7 — quality checks: deterministic checks ran in composeCover; llava looks at the front. */
-  reporter.step("qc", llm.vision ? `Deterministic checks + ${llm.ollama.visionModel}` : "Deterministic checks");
+  const vision = llm.vision && featureOn("qcReview");
+  reporter.step("qc", vision ? `Deterministic checks + ${llm.ollama.visionModel}` : "Deterministic checks");
   let qc = out.qc;
-  if (llm.vision && qc.fails === 0) {
-    const vision = await llmReview(out.frontPng, out.cfg.title, llmOpts(llm, "vision")).catch(() => null);
-    if (vision) {
-      qc = mergeVision(qc, vision, AUTO_THRESHOLD());
-      reporter.log(`Vision review (${llm.ollama.visionModel}): score ${vision.score ?? "—"}.`);
+  if (vision && qc.fails === 0) {
+    const review = await llmReview(out.frontPng, out.cfg.title, llmOpts(llm, "vision")).catch(() => null);
+    if (review) {
+      qc = mergeVision(qc, review, AUTO_THRESHOLD());
+      reporter.log(`Vision review (${llm.ollama.visionModel}): score ${review.score ?? "—"}.`);
     } else {
       reporter.log("Vision review skipped — Ollama did not answer.", "warn");
     }
+  }
+  // A cover headed for review gets one plain sentence and, when an override can
+  // help, a one-click fix (llama3.2, or the rule table when Ollama is off/down).
+  if (qc.status !== "auto_approved" && qc.issues.length) {
+    const explain = await explainQc({ issues: qc.issues, cfg: out.cfg, title: out.cfg.title }, ask("qcExplainer"));
+    qc = { ...qc, explain };
+    reporter.log(`Explainer (${explain.source === "ollama" ? "llama3.2" : "rules"}): ${explain.sentence}`);
   }
   const render = repo.addRender(db, coverId, {
     id: renderId,

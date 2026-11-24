@@ -27,12 +27,12 @@ export const COVER_STATUSES = [
 
 /* -------------------------------------------------------------- projects */
 
-export function createProject(db, accountId, { name, platform = "PS5", layout = "auto" }) {
+export function createProject(db, accountId, { name, platform = "PS5", layout = "auto", description = "" }) {
   const id = crypto.randomUUID();
   db.prepare(
-    `INSERT INTO projects (id, account_id, name, platform, layout, accent, mark, address, edition, created_at)
-     VALUES (?, ?, ?, ?, ?, '', '', '', '', ?)`
-  ).run(id, accountId, String(name).trim().slice(0, 120) || "Untitled project", platform === "PS4" ? "PS4" : "PS5", layout, nowIso());
+    `INSERT INTO projects (id, account_id, name, platform, layout, accent, mark, address, edition, description, created_at)
+     VALUES (?, ?, ?, ?, ?, '', '', '', '', ?, ?)`
+  ).run(id, accountId, String(name).trim().slice(0, 120) || "Untitled project", platform === "PS4" ? "PS4" : "PS5", layout, String(description || "").trim().slice(0, 400), nowIso());
   return getProject(db, accountId, id);
 }
 
@@ -58,12 +58,13 @@ export function updateProjectTheme(db, accountId, projectId, theme = {}) {
   if (!project) return null;
   const pick = (k, max) =>
     theme[k] === undefined ? project[k] : String(theme[k]).slice(0, max);
-  db.prepare("UPDATE projects SET layout = ?, accent = ?, mark = ?, address = ?, edition = ?, platform = ? WHERE id = ? AND account_id = ?").run(
+  db.prepare("UPDATE projects SET layout = ?, accent = ?, mark = ?, address = ?, edition = ?, description = ?, platform = ? WHERE id = ? AND account_id = ?").run(
     ["auto", "ps4", "ps5"].includes(theme.layout) ? theme.layout : project.layout,
     pick("accent", 32),
     pick("mark", 24),
     pick("address", 200),
     pick("edition", 60),
+    pick("description", 400),
     theme.platform === "PS4" || theme.platform === "PS5" ? theme.platform : project.platform,
     projectId,
     accountId
@@ -448,6 +449,18 @@ export function deleteArt(db, coverId, slot) {
 export function setCoverPlatform(db, coverId, platform) {
   db.prepare("UPDATE covers SET platform = ?, updated_at = ? WHERE id = ?").run(
     platform === "PS4" ? "PS4" : "PS5",
+    nowIso(),
+    coverId
+  );
+}
+
+/** Undo of a decision: restore the status and approved version exactly. */
+export function restoreCoverStatus(db, coverId, status, approvedRenderId = "") {
+  if (!COVER_STATUSES.includes(status)) throw new Error(`Unknown status ${status}`);
+  db.prepare("UPDATE covers SET status = ?, approved_render_id = ?, decided_at = CASE WHEN ? IN ('approved','rejected') THEN decided_at ELSE '' END, updated_at = ? WHERE id = ?").run(
+    status,
+    approvedRenderId || "",
+    status,
     nowIso(),
     coverId
   );

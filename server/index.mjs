@@ -26,9 +26,12 @@ import * as auth from "./auth.mjs";
 import { buildCover } from "./build.mjs";
 import { createWorker, enqueueBuild, pendingJobs, latestJobForCover, activeJobs } from "./jobs.mjs";
 import { llmConfig, llmOpts, publicLlmConfig } from "./llm.mjs";
-import { listModels, llmCopy, RAWG_ORDERING } from "../lib/sources.mjs";
+import { fetchBuffer, listModels, RAWG_ORDERING } from "../lib/sources.mjs";
 import { createCatalog } from "./catalog.mjs";
 import { mergeDuplicateCovers } from "./dedupe.mjs";
+import { createAssist } from "./assist.mjs";
+import { artIdeas, backCopy, COPY_PARTS, fallbackCopy as fallbackCopyLib, moodColour, shelfDescription, suggestTitles } from "../lib/assist.mjs";
+import { ensureContrast, sampleAccent } from "../lib/color.mjs";
 import * as purge from "./purge.mjs";
 import { createGenerator, MAX_PER_PRESS } from "./generated.mjs";
 import { GeminiError, GEMINI_DEFAULT_MODEL } from "../lib/gemini.mjs";
@@ -115,6 +118,9 @@ export function createApp(options = {}) {
 
   // Every server-side RAWG request is counted against the 20k/month free tier.
   const onRawgCall = () => auth.recordUsage(db, account().id, "rawg.request");
+  // Ollama features: per-account switches, llama3.2/llava calls, deterministic fallbacks.
+  const assist = createAssist({ db, accountId: () => account().id });
+
   // AI art (Gemini). Server-side only; off when GEMINI_API_KEY is unset.
   const generator = createGenerator({
     dataDir,
@@ -157,6 +163,7 @@ export function createApp(options = {}) {
         kind: job.kind,
         catalog,
         aiArt: aiStepOn() ? (args) => generator.pipelineStep(args) : null,
+        assist,
         onRawgCall,
       }),
   });
@@ -211,6 +218,7 @@ export function createApp(options = {}) {
       error: c.error || null,
       score: qc && Number.isFinite(qc.score) ? qc.score : null,
       issues: qc?.issues || [],
+      explain: qc?.explain || null,
       decidedAt: c.decided_at || null,
       createdAt: c.created_at,
       renderId: c.render_id || extra.renderId || null,
@@ -241,7 +249,10 @@ export function createApp(options = {}) {
       score: Number.isFinite(qc.score) ? qc.score : null,
       status: qc.status || null,
       issues: qc.issues || [],
+      // One plain sentence + an optional whitelisted override fix (QC explainer).
+      explain: qc.explain || null,
       mode: meta.mode || null,
+      mood: meta.mood || null,
       front: meta.front ? { source: meta.front.source, kind: meta.front.kind, width: meta.front.width, height: meta.front.height } : null,
       approved: Boolean(cover.approved_render_id) && cover.approved_render_id === r.id,
       frontUrl: `/api/renders/${r.id}/front.png`,
@@ -258,6 +269,7 @@ export function createApp(options = {}) {
     mark: p.mark,
     edition: p.edition,
     address: p.address,
+    description: p.description || "",
     coverCount: p.cover_count === undefined ? undefined : Number(p.cover_count),
     readyCount: p.ready_count === undefined ? undefined : Number(p.ready_count),
     createdAt: p.created_at,
@@ -324,6 +336,13 @@ export function createApp(options = {}) {
         "POST /api/games/:rawgId/ai-art",
         "GET /api/generated/:rawgId/:file",
         "PUT /api/settings/pipeline",
+        "GET /api/settings/ollama",
+        "PUT /api/settings/ollama",
+        "POST /api/settings/ollama/test",
+        "POST /api/projects/describe",
+        "POST /api/games/:rawgId/mood",
+        "POST /api/games/:rawgId/ai-prompt-ideas",
+        "POST /api/covers/:id/status",
         "POST /api/games/:rawgId/copy",
         "POST /api/games/:rawgId/covers",
         "GET /api/covers",
@@ -359,6 +378,7 @@ export function createApp(options = {}) {
       name,
       platform: body.platform,
       layout: body.layout || "auto",
+      description: body.description,
     });
     return sendJson(res, 201, { project: projectDto({ ...project, cover_count: 0, ready_count: 0 }) });
   }
@@ -803,7 +823,16 @@ export function createApp(options = {}) {
     const games = await Promise.all(
       result.games.map(async (g) => ({ ...g, cover: coverRef(covers.get(g.id)), art: await catalog.summary(g.id) }))
     );
-    return sendJson(res, 200, { games, count: games.length, page, next: result.next, total: result.total });
+    // Nothing found for a typed query: "Did you mean…" from llama3.2, or the deterministic fallback.
+    const suggest = !games.length && q && page === 1 ? await suggestTitles(q, assist.askFor("smartSearch")) : null;
+    return sendJson(res, 200, {
+      games,
+      count: games.length,
+      page,
+      next: result.next,
+      total: result.total,
+      ...(suggest ? { suggestions: suggest.suggestions, suggestionSource: suggest.source } : {}),
+    });
   }
 
   async function getGame(req, res, ctx) {
@@ -828,7 +857,7 @@ export function createApp(options = {}) {
         description: m.description.slice(0, 2000),
         platforms: g.platforms || [],
       },
-      copy: (await catalog.cachedCopy(m.id)) || { ...catalog.fallbackCopy(m), source: "rawg" },
+      copy: (await catalog.cachedCopy(m.id)) || { ...fallbackCopyOf(m), source: "rawg" },
       covers,
     });
   }
@@ -839,21 +868,101 @@ export function createApp(options = {}) {
   }
 
   /** Draft back-cover copy with the configured language model; RAWG fallback otherwise. Cached per game. */
+  /**
+   * Back-cover text: tagline, 60–90 word blurb and 3–4 bullets in one llama3.2
+   * call (RAWG fallback). `part` regenerates only that part with a new seed,
+   * keeping `current` (the user's edits) for the rest. Cached per game.
+   */
   async function draftGameCopy(req, res, ctx) {
     const g = await fromCatalog(() => catalog.game(ctx.params.id));
     const body = await readJson(req);
+    const part = COPY_PARTS.includes(body.part) ? body.part : null;
     const cached = await catalog.cachedCopy(g.meta.id);
-    if (cached && !body.refresh) return sendJson(res, 200, cached);
-    const llm = llmConfig(db, account().id, secret);
-    const copy = await llmCopy(g.meta, llmOpts(llm, "text")).catch(() => null);
-    const clean = copy ? cleanCopy(copy) : null;
-    if (clean) {
-      const value = { ...clean, source: llm.provider };
-      await catalog.saveCopy(g.meta.id, value);
-      return sendJson(res, 200, value);
-    }
-    return sendJson(res, 200, { ...catalog.fallbackCopy(g.meta), source: "rawg" });
+    if (cached && !body.refresh && !part) return sendJson(res, 200, cached);
+    const current = body.current && typeof body.current === "object" ? cleanCopy(body.current) : cached;
+    const seed = part || body.refresh ? Math.floor(Math.random() * 100000) : undefined;
+    const out = await backCopy(g.meta, assist.askFor("backCopy"), { part, current, seed });
+    const value = { tagline: out.tagline, blurb: out.blurb, features: out.features, source: out.source === "ollama" ? "ollama" : "rawg", parts: out.parts };
+    if (out.source === "ollama" || part) await catalog.saveCopy(g.meta.id, value);
+    return sendJson(res, 200, value);
   }
+
+  /** Mood word + band/spine colour, checked against the picked art's colour and for 4.5:1 contrast. */
+  async function gameMood(req, res, ctx) {
+    const g = await fromCatalog(() => catalog.game(ctx.params.id));
+    const body = await readJson(req);
+    let artColour = null;
+    if (body.artId) {
+      const art = await fromCatalog(() => catalog.art(g.meta.id));
+      const item = art.items.find((i) => i.id === body.artId);
+      if (item) {
+        const local = catalog.localFile(item.url);
+        const source = local || (await fetchBuffer(item.thumb || item.url).catch(() => null));
+        if (source) artColour = await sampleAccent(source, null);
+      }
+    }
+    const mood = await moodColour(g.meta, assist.askFor("moodColour"), { artColour });
+    return sendJson(res, 200, mood);
+  }
+
+  /** "3 ideas": three different AI-art prompts. Cached per game unless refreshed. */
+  const ideasCache = new Map();
+  async function gameArtIdeas(req, res, ctx) {
+    const g = await fromCatalog(() => catalog.game(ctx.params.id));
+    const body = await readJson(req);
+    if (!body.refresh && ideasCache.has(g.meta.id)) return sendJson(res, 200, ideasCache.get(g.meta.id));
+    const out = await artIdeas(g.meta, assist.askFor("artIdeas"), { seed: body.refresh ? Math.floor(Math.random() * 100000) : undefined });
+    if (out.source === "ollama") ideasCache.set(g.meta.id, out);
+    return sendJson(res, 200, out);
+  }
+
+  /** "Write with AI" for a shelf: from its name and (for an existing shelf) its games. */
+  async function describeShelf(req, res) {
+    const body = await readJson(req);
+    const name = String(body.name || "").trim().slice(0, 120);
+    if (!name) throw new HttpError(400, "Give the shelf a name first.");
+    let games = Array.isArray(body.games) ? body.games.map((t) => String(t).slice(0, 120)).slice(0, 30) : [];
+    if (body.projectId) {
+      const project = await projectOr404(String(body.projectId));
+      games = repo.listCovers(db, account().id, project.id).map((c) => c.title);
+    }
+    return sendJson(res, 200, await shelfDescription({ name, games }, assist.askFor("shelfDescription")));
+  }
+
+  /** Undo for an approval: put the cover back exactly as it was (status + approved version). */
+  async function restoreCoverStatus(req, res, ctx) {
+    const cover = await coverOr404(ctx.params.id);
+    const body = await readJson(req);
+    const status = String(body.status || "");
+    if (!["needs_review", "auto_approved", "failed", "approved", "rejected"].includes(status)) {
+      throw new HttpError(400, "That status cannot be restored.");
+    }
+    let renderId = "";
+    if (body.approvedRenderId) {
+      const v = repo.listVersions(db, account().id, cover.id).find((r) => r.id === String(body.approvedRenderId));
+      if (!v) throw new HttpError(400, "That version does not belong to this cover.");
+      renderId = v.id;
+    }
+    repo.restoreCoverStatus(db, cover.id, status, renderId);
+    return sendJson(res, 200, { id: cover.id, status, approvedRenderId: renderId || null });
+  }
+
+  /* ------------------------------------------------- Settings → Ollama */
+
+  async function getOllamaSettings(req, res) {
+    const config = llmConfig();
+    return sendJson(res, 200, { host: config.ollama.host, status: await probeLlm(config), features: assist.list() });
+  }
+
+  async function putOllamaSettings(req, res) {
+    const body = await readJson(req);
+    if (typeof body.enabled !== "boolean" || !assist.setEnabled(String(body.feature || ""), body.enabled)) {
+      throw new HttpError(400, "Send { feature, enabled } with a known feature and a boolean.");
+    }
+    return sendJson(res, 200, { features: assist.list() });
+  }
+
+  const testOllama = async (req, res) => sendJson(res, 200, await assist.test());
 
   /** The project new covers land in: the one asked for, or the account's first shelf (created if none). */
   async function targetProject(projectId) {
@@ -901,7 +1010,17 @@ export function createApp(options = {}) {
     const source = repo.coverSource(cover);
     repo.setCoverSource(db, cover.id, { ...source, rawgId: g.meta.id, ...(front ? { front } : {}) });
     if (copy) repo.setCoverMeta(db, cover.id, { copy: { tagline: copy.tagline, blurb: copy.blurb, features: copy.features } });
-    repo.setCoverOverrides(db, cover.id, keptOverrides({ ...repo.coverOverrides(cover), style }));
+    // Choices from the live preview: title position and a band/spine colour. A
+    // colour chosen here is locked, so the build's mood step does not replace it.
+    const chosen = {};
+    if (body.titleAnchor === "top" || body.titleAnchor === "bottom") chosen.titleAnchor = body.titleAnchor;
+    if (/^#[0-9a-f]{6}$/i.test(String(body.colour || ""))) {
+      const colour = ensureContrast(String(body.colour));
+      chosen.accent = colour;
+      chosen.spineColor = colour;
+      repo.setCoverSource(db, cover.id, { ...repo.coverSource(repo.getCover(db, account().id, cover.id)), colourLocked: true, mood: body.mood ? String(body.mood).slice(0, 20) : undefined });
+    }
+    repo.setCoverOverrides(db, cover.id, keptOverrides({ ...repo.coverOverrides(cover), style, ...chosen }));
     const jobId = enqueueBuild(db, account().id, cover.id);
 
     const fresh = repo.listAccountCovers(db, account().id, { projectId: cover.project_id }).find((c) => c.id === cover.id);
@@ -1100,6 +1219,13 @@ export function createApp(options = {}) {
     ["POST", /^\/api\/games\/([^/]+)\/ai-art$/, postAiArt],
     ["GET", /^\/api\/generated\/([^/]+)\/([^/]+)$/, getGenerated],
     ["PUT", /^\/api\/settings\/pipeline$/, putPipelineSettings],
+    ["GET", /^\/api\/settings\/ollama$/, getOllamaSettings],
+    ["PUT", /^\/api\/settings\/ollama$/, putOllamaSettings],
+    ["POST", /^\/api\/settings\/ollama\/test$/, testOllama],
+    ["POST", /^\/api\/projects\/describe$/, describeShelf],
+    ["POST", /^\/api\/games\/([^/]+)\/mood$/, gameMood],
+    ["POST", /^\/api\/games\/([^/]+)\/ai-prompt-ideas$/, gameArtIdeas],
+    ["POST", /^\/api\/covers\/([^/]+)\/status$/, restoreCoverStatus],
     ["POST", /^\/api\/games\/([^/]+)\/copy$/, draftGameCopy],
     ["POST", /^\/api\/games\/([^/]+)\/covers$/, createGameCover],
     ["GET", /^\/api\/covers$/, listCovers],
@@ -1169,10 +1295,16 @@ export function createApp(options = {}) {
 /** Only the override keys the renderer reads ever reach the database. */
 function keptOverrides(raw) {
   const allowed = {};
-  for (const key of ["title", "titleSize", "titleAnchor", "titleAlign", "zoom", "offX", "offY", "ribbon", "subtitle", "style", "accent"]) {
+  for (const key of ["title", "titleSize", "titleAnchor", "titleAlign", "zoom", "offX", "offY", "ribbon", "subtitle", "style", "accent", "spineColor"]) {
     if (raw && raw[key] !== undefined) allowed[key] = raw[key];
   }
   return allowed;
+}
+
+/** RAWG-only back-cover text (no model), in the shape the game screen edits. */
+function fallbackCopyOf(meta) {
+  const { tagline, blurb, features } = fallbackCopyLib(meta);
+  return { tagline, blurb, features };
 }
 
 /** Back-cover copy from a client or a model: three known fields, bounded lengths. */

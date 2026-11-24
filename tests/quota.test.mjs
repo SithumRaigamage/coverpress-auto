@@ -107,3 +107,25 @@ test("DEV_MODE=true bypasses every plan limit but still counts RAWG", async () =
     delete process.env.DEV_MODE;
   }
 });
+
+test("DEV_MODE=true: 25 covers in a row all succeed on the free plan, never a 402", async () => {
+  process.env.DEV_MODE = "true";
+  try {
+    await withServer(async (server) => {
+      const projectId = await createProject(server.url, "Dev run");
+      for (let i = 1; i <= 25; i++) {
+        const res = await importTitles(server.url, projectId, `Dev cover ${i}`);
+        assert.equal(res.status, 201, `cover ${i}`);
+        const body = await res.json();
+        assert.equal(body.created.length, 1, `cover ${i}: ${body.message}`);
+        assert.equal(body.skipped, 0);
+      }
+      const me = (await getJson(server.url, "/api/me")).body.account;
+      assert.equal(me.plan.name, "free");
+      assert.equal(me.usage.used, 25, "usage is still recorded, just not enforced");
+      assert.ok(25 > PLANS.free.coversPerMonth);
+    });
+  } finally {
+    delete process.env.DEV_MODE;
+  }
+});
